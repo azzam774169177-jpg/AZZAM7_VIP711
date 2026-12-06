@@ -1,0 +1,28 @@
+name: AZZAM7_VIP_711 checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q bridge_api.py telegram_bot.py
+      - name: Run parser tests
+        env:
+          TELEGRAM_BOT_TOKEN: "test-token"
+          TELEGRAM_ALLOWED_CHAT_ID: "123456"
+          BRIDGE_API_TOKEN: "test-bridge-token"
+        run: python -m unittest discover -s tests -v
