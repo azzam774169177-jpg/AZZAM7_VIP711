@@ -10,6 +10,8 @@ import os
 import secrets
 import time
 import uuid
+import json
+import urllib.request
 from collections import deque
 from threading import Lock
 from typing import Any, Literal
@@ -26,6 +28,7 @@ LIVE_TRADING_ENABLED = os.getenv("ENABLE_LIVE_TRADING", "false").lower() == "tru
 app = FastAPI(title=f"{APP_NAME} Bridge", version="0.2.0")
 _queue: deque[dict[str, Any]] = deque()
 _results: dict[str, dict[str, Any]] = {}
+_command_chats: dict[str, str] = {}
 _lock = Lock()
 
 
@@ -86,6 +89,7 @@ def enqueue_command(command: CommandIn) -> dict[str, Any]:
     }
     with _lock:
         _queue.append(item)
+        _command_chats[item["id"]] = command.telegram_chat_id
     return {"accepted": True, "command_id": item["id"], "status": "queued"}
 
 
@@ -103,6 +107,28 @@ def report_result(result: ResultIn) -> dict[str, Any]:
     record["received_at"] = int(time.time())
     with _lock:
         _results[result.command_id] = record
+        chat_id = _command_chats.pop(result.command_id, "")
+    # Notify Telegram only after the EA has reported its MT5-side result.
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if bot_token and chat_id:
+        text = (
+            "✅ تم تنفيذ الأمر وقبوله من MT5"
+            if result.status == "executed"
+            else f"❌ نتيجة MT5: {result.status}\\n{result.message}"
+        )
+        try:
+            body = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+            request = urllib.request.Request(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=8):
+                pass
+        except Exception:
+            # Do not lose the stored MT5 result if Telegram notification fails.
+            pass
     return {"stored": True, "command_id": result.command_id}
 
 
