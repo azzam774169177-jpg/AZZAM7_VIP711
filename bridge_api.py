@@ -1,8 +1,8 @@
-"""AZZAM7_VIP_711 bridge API starter.
+"""AZZAM7_VIP_711 authenticated command bridge.
 
-This service only queues and relays commands. It does NOT connect to MT5
-or execute trades. Live trading remains disabled until a separately reviewed
-MT5 receiver is implemented and tested.
+This API relays validated market-order requests to the MT5 receiver.
+It does not claim execution until the EA reports an MT5 result.
+Queue/results are in-memory in this starter and reset on restart.
 """
 from __future__ import annotations
 
@@ -12,28 +12,36 @@ import time
 import uuid
 from collections import deque
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 load_dotenv()
-
 APP_NAME = "AZZAM7_VIP_711"
 API_TOKEN = os.getenv("BRIDGE_API_TOKEN", "")
 LIVE_TRADING_ENABLED = os.getenv("ENABLE_LIVE_TRADING", "false").lower() == "true"
 
-app = FastAPI(title=f"{APP_NAME} Bridge", version="0.1.0")
+app = FastAPI(title=f"{APP_NAME} Bridge", version="0.2.0")
 _queue: deque[dict[str, Any]] = deque()
 _results: dict[str, dict[str, Any]] = {}
 _lock = Lock()
 
 
 class CommandIn(BaseModel):
-    action: str = Field(min_length=1, max_length=40)
-    symbol: str = Field(default="XAUUSD", min_length=1, max_length=20)
-    payload: dict[str, Any] = Field(default_factory=dict)
+    action: Literal["market_buy", "market_sell"]
+    symbol: Literal["XAUUSD"] = "XAUUSD"
+    sl: float = Field(gt=0)
+    tp: float = Field(gt=0)
+    volume: float = Field(default=0.01, gt=0, le=0.01)
+    telegram_chat_id: str = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def check_levels(self):
+        if self.sl == self.tp:
+            raise ValueError("SL and TP must be different")
+        return self
 
 
 class ResultIn(BaseModel):
@@ -56,20 +64,24 @@ def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": APP_NAME,
-        "mode": "relay-only",
+        "mode": "guarded-market-order-relay",
         "live_trading_enabled": LIVE_TRADING_ENABLED,
     }
 
 
 @app.post("/bridge/command", dependencies=[Depends(require_token)])
 def enqueue_command(command: CommandIn) -> dict[str, Any]:
-    # The API deliberately refuses trade commands while live trading is disabled.
+    if not LIVE_TRADING_ENABLED:
+        raise HTTPException(status_code=423, detail="Bridge live trading gate is disabled")
     item = {
         "id": str(uuid.uuid4()),
         "created_at": int(time.time()),
         "action": command.action,
         "symbol": command.symbol,
-        "payload": command.payload,
+        "sl": command.sl,
+        "tp": command.tp,
+        "volume": command.volume,
+        "telegram_chat_id": command.telegram_chat_id,
         "status": "queued",
     }
     with _lock:
@@ -82,8 +94,7 @@ def next_command() -> dict[str, Any]:
     with _lock:
         if not _queue:
             return {"command": None}
-        item = _queue.popleft()
-    return {"command": item}
+        return {"command": _queue.popleft()}
 
 
 @app.post("/bridge/result", dependencies=[Depends(require_token)])
